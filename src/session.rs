@@ -583,6 +583,10 @@ fn connection(
                         h.id.as_deref().unwrap_or("-"),
                         h.pv.unwrap_or(1)
                     );
+                    debug!(
+                        "hello caps: display_max_frame_rate={:?} video_caps={:?}",
+                        h.display_max_frame_rate, h.video_caps
+                    );
                     match desktop::plan(&h, &opts.desktop) {
                         Ok(p) => {
                             info!("plan: {p}");

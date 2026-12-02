@@ -15,6 +15,7 @@ work=target/package
 out="$work/$name"
 
 cargo build --release
+tgt="${CARGO_TARGET_DIR:-target}"
 rm -rf "$work" && mkdir -p "$out/driver" "$work/dl" dist
 
 curl -sSfL -o "$work/dl/vdd.zip" "$VDD_URL"
@@ -24,7 +25,7 @@ for f in MttVDD.inf MttVDD.dll mttvdd.cat; do cp "$work/dl/vdd/VirtualDisplayDri
 curl -sSfL -o "$out/driver/LICENSE.txt" "$VDD_LICENSE"
 python3 packaging/make_vdd_settings.py "$out/driver/vdd_settings.xml"
 
-cp target/x86_64-pc-windows-gnullvm/release/OpenDisplay.exe target/x86_64-pc-windows-gnullvm/release/opendisplay-win.exe "$out/"
+cp $tgt/x86_64-pc-windows-gnullvm/release/OpenDisplay.exe $tgt/x86_64-pc-windows-gnullvm/release/opendisplay-win.exe "$out/"
 cp packaging/*.cmd "$out/"
 sed 's/$/\r/' packaging/README.txt > "$out/README.txt"
 sed 's/$/\r/' LICENSE > "$out/LICENSE.txt"

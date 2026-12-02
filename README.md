@@ -8,12 +8,40 @@ It works with the free **OpenDisplay** app ([opendisplay.app](https://opendispla
 [App Store](https://apps.apple.com/us/app/opendisplay/id6780264891)), which so
 far only had a Mac version for the computer side. This is the Windows side.
 
+> **This is a fork** of [vhdlmike-labs/opendisplay-win](https://github.com/vhdlmike-labs/opendisplay-win)
+> (the Windows sender for OpenDisplay), based on its 0.2.6. It adds stability fixes
+> for the virtual monitor, mostly so that your real screens are never left black
+> or stranded. Releases here: [latest release](https://github.com/burni2001/opendisplay-win/releases/latest).
+
+### What this fork adds
+
+- **No more black monitor after the driver install.** The desktop is extended again
+  right after installing the virtual display driver.
+- **Virtual monitor is no longer saved permanently.** The generated display topology
+  is applied for the current session only (it used to be stored in Windows' display
+  database, which could leave the main monitor black after a reconnect).
+- **Display guard.** While the iPad is attached, OpenDisplay notices when Windows
+  drops a real monitor from the desktop (it does this when a monitor is added),
+  extends again, moves your windows back and re-applies the virtual monitor's
+  resolution. Disable it with `opendisplay-win.exe --no-auto-extend`.
+- **Clean detach.** If the iPad disappears (cable pulled, app closed), the virtual
+  monitor is detached after 3 failed reconnects, so windows and the mouse are not
+  stranded on a missing screen. Windows that were on it come back on the next connect.
+- **Remembers the monitor's position** on your desktop (`virtual-position.txt`) and
+  restores it on the next connect.
+- **Pointer and touch follow the monitor** when you rearrange screens in Windows
+  Settings while streaming.
+- **Safety scripts** in the zip: `Backup display config.cmd`, `Restore display config.cmd`
+  and `Recover display.cmd` (re-extends the desktop if a screen stays black).
+
+Everything else (tray menu, Mirror, Battery saver, USB/Wi-Fi, Pencil) works as in the original.
+
 ## Get started in 3 steps
 
 ### 1. Download and unzip
 
 Download **OpenDisplay-Windows-x.y.z.zip** from the
-[latest release](https://github.com/vhdlmike-labs/opendisplay-win/releases/latest) and
+[latest release](https://github.com/burni2001/opendisplay-win/releases/latest) and
 unzip it to a folder you keep, e.g. `Documents\OpenDisplay`.
 
 ### 2. Install the virtual screen (once)
@@ -93,7 +121,8 @@ Click the icon (left or right button) to open the menu:
 | Icon is amber and the iPad mirrors | Run `Install virtual display.cmd` again. It also repairs the virtual screen if it got stuck. |
 | The iPad disconnects every second or two | Another computer or a second copy of OpenDisplay is connected to the same iPad. Only one can use it at a time. |
 | USB not found | Install the **Apple Devices** app (Microsoft Store), unlock the iPad, and tap *Trust* if it asks. |
-| Anything else | Turn on **Write log file** in the menu, reproduce the problem, then **Open log file** and include it in an [issue](https://github.com/vhdlmike-labs/opendisplay-win/issues). |
+| A screen stays black | Double-click `Recover display.cmd`. If that is not enough, `Restore display config.cmd` brings back the display settings saved by `Backup display config.cmd` (run the backup before installing the driver). |
+| Anything else | Turn on **Write log file** in the menu, reproduce the problem, then **Open log file** and include it in an [issue](https://github.com/burni2001/opendisplay-win/issues). |
 
 **Uninstall:** quit OpenDisplay, double-click `Uninstall virtual display.cmd`,
 then delete the folder.
@@ -258,4 +287,5 @@ release zip in `dist/`.
 
 ### License
 
+Original work by vhdlmike-labs, fork changes by Börni (burni2001).
 GPL-3.0-only, like OpenDisplay, from which the protocol crates and `desktop.rs`/`latest.rs` come.
