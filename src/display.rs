@@ -450,7 +450,7 @@ fn attach_virtual(mode: &OutputMode, loud: bool) {
         SetDisplayConfig(
             Some(&config),
             Some(&modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
         )
     };
     if r == 0 {
