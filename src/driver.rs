@@ -240,6 +240,14 @@ fn elevate_or(args: &str, f: fn() -> Result<()>) -> Result<()> {
 
 pub fn install() -> Result<()> {
     elevate_or("install-driver", install_elevated)?;
+    // Windows may leave only the new virtual monitor active after the install,
+    // which blanks the real screens: extend the desktop back onto all of them.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if let Err(e) = crate::display::extend_all() {
+            println!("could not re-extend the desktop: {e:#}");
+        }
+    }
     if installed() {
         println!("Virtual display driver is installed. Start opendisplay-win.exe to use the device as a second screen.");
         Ok(())

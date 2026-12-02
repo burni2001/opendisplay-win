@@ -475,6 +475,18 @@ fn attach_virtual(mode: &OutputMode, loud: bool) {
     }
 }
 
+/// Re-extends the desktop onto every connected monitor (Win+P "Extend").
+/// Installing the virtual display driver can leave Windows with only the new
+/// monitor active, which blanks the real screens; this undoes that. It needs no
+/// administrator rights and does not touch the saved display database.
+pub fn extend_all() -> Result<()> {
+    let r = unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) };
+    if r != 0 {
+        bail!("SetDisplayConfig(extend) failed: error {r}");
+    }
+    Ok(())
+}
+
 /// A virtual display driver's monitor (MTT Virtual Display Driver,
 /// parsec-vdd, ...), attached to the desktop for the session: extended
 /// (Win+P "Extend"), sized to the receiver's desktop and scaled like it, and
