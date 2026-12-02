@@ -230,6 +230,18 @@ impl Capturer {
         }
     }
 
+    /// A black image the size of the duplicated surface, to stream instead of
+    /// the desktop while the PC's displays are off.
+    pub fn black_frame(&self) -> Result<ID3D11Texture2D> {
+        let tex = frame_texture(&self.gpu.device, self.width, self.height)?;
+        unsafe {
+            let mut rtv = None;
+            self.gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+            self.gpu.context.ClearRenderTargetView(&rtv.context("no render target view")?, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        Ok(tex)
+    }
+
     /// Wait up to `timeout_ms` for a new desktop image. An error means the
     /// duplication is gone (mode change, secure desktop, display removed):
     /// drop this capturer and build a new one.

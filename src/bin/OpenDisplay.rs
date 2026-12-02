@@ -15,7 +15,7 @@ use std::time::Duration;
 use opendisplay_win::app::{self, RunConfig, SingleInstance};
 use opendisplay_win::display;
 use opendisplay_win::driver;
-use opendisplay_win::session::Status;
+use opendisplay_win::session::{DisplayOff, Status};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,6 +42,9 @@ const ID_SAVER_OFF: usize = 40;
 const ID_SAVER_ON: usize = 41;
 const ID_SAVER_AUTO: usize = 42;
 const ID_AUTOSTART: usize = 30;
+const ID_DISPLAY_OFF_BLACK: usize = 50;
+const ID_DISPLAY_OFF_DISCONNECT: usize = 51;
+const ID_DISPLAY_OFF_KEEP: usize = 52;
 const ID_LOG: usize = 31;
 const ID_OPEN_LOG: usize = 32;
 const ID_INSTALL_DRIVER: usize = 33;
@@ -124,6 +127,8 @@ struct Settings {
     mirror_label: String,
     connection: Connection,
     battery_saver: BatterySaver,
+    /// What to do while the PC's displays are off.
+    display_off: DisplayOff,
     log_file: bool,
 }
 
@@ -358,6 +363,7 @@ impl Ui {
             }
             TrayStatus::Status(Status::DeviceAsleep) => ("Device locked; reconnects when unlocked".into(), 1),
             TrayStatus::Status(Status::AppClosed) => ("OpenDisplay app closed on the device; waiting".into(), 1),
+            TrayStatus::Status(Status::Paused) => ("Disconnected while the monitors are off".into(), 1),
             TrayStatus::Status(Status::Stopped) => ("Stopped".into(), 1),
             TrayStatus::Error(e) => (format!("Error: {e}"), 3),
         }
@@ -459,6 +465,14 @@ impl Ui {
                 let t = wide(label);
                 let _ = AppendMenuW(menu, MF_POPUP, saver.0 as usize, PCWSTR(t.as_ptr()));
             }
+            if let Ok(off) = CreatePopupMenu() {
+                let m = self.settings.display_off;
+                add(off, MF_STRING | check(m == DisplayOff::Black), ID_DISPLAY_OFF_BLACK, "&Black screen on the device");
+                add(off, MF_STRING | check(m == DisplayOff::Disconnect), ID_DISPLAY_OFF_DISCONNECT, "&Disconnect the device");
+                add(off, MF_STRING | check(m == DisplayOff::Keep), ID_DISPLAY_OFF_KEEP, "&Keep streaming");
+                let t = wide("When monitors &sleep");
+                let _ = AppendMenuW(menu, MF_POPUP, off.0 as usize, PCWSTR(t.as_ptr()));
+            }
             add(menu, MF_STRING | check(autostart_enabled()), ID_AUTOSTART, "&Start with Windows");
             add(menu, MF_STRING | check(self.settings.log_file), ID_LOG, "Write &log file");
             if log_path().exists() {
@@ -528,6 +542,15 @@ impl Ui {
                         self.settings.save();
                     }
                 }
+            }
+            ID_DISPLAY_OFF_BLACK | ID_DISPLAY_OFF_DISCONNECT | ID_DISPLAY_OFF_KEEP => {
+                s.display_off = match id {
+                    ID_DISPLAY_OFF_DISCONNECT => DisplayOff::Disconnect,
+                    ID_DISPLAY_OFF_KEEP => DisplayOff::Keep,
+                    _ => DisplayOff::Black,
+                };
+                s.save();
+                opendisplay_win::session::set_display_off_mode(s.display_off);
             }
             ID_AUTOSTART => set_autostart(!autostart_enabled()),
             ID_LOG => {
@@ -753,6 +776,7 @@ fn main() {
     init_logging();
     let settings = Settings::load();
     LOG_ON.store(settings.log_file, Ordering::Relaxed);
+    opendisplay_win::session::set_display_off_mode(settings.display_off);
     tracing::info!("OpenDisplay {} starting", env!("CARGO_PKG_VERSION"));
 
     unsafe {

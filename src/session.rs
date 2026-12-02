@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -59,6 +59,8 @@ pub enum Status {
     DeviceAsleep,
     /// The OpenDisplay app was closed on the device.
     AppClosed,
+    /// Disconnected while the PC's displays are off.
+    Paused,
     Stopped,
 }
 
@@ -90,6 +92,8 @@ enum Outcome {
     Closing,
     /// Another Windows session took over the screen (fast user switching).
     Inactive,
+    /// The PC's displays went off (mode `Disconnect`).
+    DisplaysOff,
 }
 
 /// Whether this process runs in the Windows session at the physical screen.
@@ -107,6 +111,85 @@ pub fn session_is_active() -> bool {
         }
         // 0xFFFFFFFF: between sessions (switching users); wait it out.
         WTSGetActiveConsoleSessionId() == mine
+    }
+}
+
+/// Whether the PC's displays are on (`GUID_CONSOLE_DISPLAY_STATE`: 0 off, 1 on,
+/// 2 dimmed). Kept current by a power-setting callback once pausing is enabled.
+static DISPLAY_ON: AtomicBool = AtomicBool::new(true);
+static DISPLAY_OFF_MODE: AtomicU8 = AtomicU8::new(DisplayOff::Keep as u8);
+static DISPLAY_LISTENER: std::sync::Once = std::sync::Once::new();
+
+/// What to do while Windows has the PC's displays switched off (a screen-off
+/// hotkey, the power plan's timeout).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum DisplayOff {
+    /// Keep streaming the desktop.
+    Keep = 0,
+    /// Send a black picture; the device stays connected and shows black.
+    #[default]
+    Black = 1,
+    /// Close the connection; it is redialed when the displays are back on.
+    Disconnect = 2,
+}
+
+pub fn set_display_off_mode(mode: DisplayOff) {
+    DISPLAY_OFF_MODE.store(mode as u8, Ordering::Relaxed);
+    if mode != DisplayOff::Keep {
+        DISPLAY_LISTENER.call_once(register_display_listener);
+    }
+}
+
+fn display_off_is(mode: DisplayOff) -> bool {
+    DISPLAY_OFF_MODE.load(Ordering::Relaxed) == mode as u8 && !DISPLAY_ON.load(Ordering::Relaxed)
+}
+
+fn display_blank() -> bool {
+    display_off_is(DisplayOff::Black)
+}
+
+fn display_paused() -> bool {
+    display_off_is(DisplayOff::Disconnect)
+}
+
+fn register_display_listener() {
+    use windows::core::GUID;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, POWERBROADCAST_SETTING,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+    const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
+
+    unsafe extern "system" fn on_power(_ctx: *const core::ffi::c_void, kind: u32, setting: *const core::ffi::c_void) -> u32 {
+        if kind == PBT_POWERSETTINGCHANGE && !setting.is_null() {
+            let s = unsafe { &*(setting as *const POWERBROADCAST_SETTING) };
+            if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 4 {
+                let state = unsafe { std::ptr::read_unaligned(s.Data.as_ptr() as *const u32) };
+                info!("display state: {}", match state { 0 => "off", 1 => "on", _ => "dimmed" });
+                DISPLAY_ON.store(state != 0, Ordering::Relaxed);
+            }
+        }
+        0
+    }
+
+    // The registration (and its parameter block) must outlive the process.
+    let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+        Callback: Some(on_power),
+        Context: std::ptr::null_mut(),
+    }));
+    let r = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(params as *mut _ as *mut core::ffi::c_void),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_CALLBACK,
+        )
+    };
+    if let Err(e) = r {
+        warn!("cannot watch the display state: {e}");
     }
 }
 
@@ -139,7 +222,22 @@ pub fn run(target: Target, backend: Box<dyn DisplayBackend>, opts: Options, stop
     // Sessions in a row that began while another sender held the receiver.
     let mut contested = 0u32;
     let mut waiting_for_screen = false;
+    let mut paused = false;
     while !stop.load(Ordering::Relaxed) {
+        if display_paused() {
+            if !paused {
+                info!("displays are off; disconnecting until they are back on");
+                report(Status::Paused);
+                paused = true;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if paused {
+            info!("displays are on; reconnecting");
+            paused = false;
+            failures = 0;
+        }
         if !session_is_active() {
             if !waiting_for_screen {
                 info!("another Windows user is at the screen; waiting until this session is active again");
@@ -212,6 +310,11 @@ pub fn run(target: Target, backend: Box<dyn DisplayBackend>, opts: Options, stop
             Ok(Outcome::Inactive) => {
                 // The loop above waits for the screen to come back.
                 report(Status::Searching);
+            }
+            Ok(Outcome::DisplaysOff) => {
+                // The loop above waits for the displays; the virtual monitor
+                // stays attached so windows keep their places.
+                report(Status::Paused);
             }
             Ok(Outcome::Sleeping) => {
                 info!("receiver is asleep; waiting for it to come back");
@@ -315,7 +418,42 @@ fn pipeline_loop(
     let mut dirty = false;
     let mut cap_ms = wall_ms();
     let (mut frames, mut window) = (0u32, Instant::now());
+    // While the PC's displays are off (mode `Black`): a black image sent
+    // twice a second instead of the desktop, so the device stays connected.
+    let mut black: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
+    let mut blanked = false;
     while !stop.load(Ordering::Relaxed) {
+        if display_blank() {
+            if !blanked {
+                info!("displays are off; sending a black picture");
+                blanked = true;
+                force_idr.store(true, Ordering::Relaxed);
+                next_due = Instant::now();
+            }
+            if black.is_none() {
+                black = Some(cap.black_frame()?);
+            }
+            if Instant::now() >= next_due && in_flight.load(Ordering::Relaxed) < MAX_VIDEO_IN_FLIGHT {
+                let idr = force_idr.swap(false, Ordering::Relaxed);
+                next_due = Instant::now() + Duration::from_millis(500);
+                let nv12 = conv.convert(black.as_ref().expect("black frame"))?;
+                for e in enc.encode(&nv12, idr)? {
+                    in_flight.fetch_add(1, Ordering::Relaxed);
+                    if events.send(Event::Encoded { annexb: e.annexb, idr: e.idr, cap_ms: wall_ms() }).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        if blanked {
+            info!("displays are on; streaming the desktop again");
+            blanked = false;
+            dirty = true;
+            force_idr.store(true, Ordering::Relaxed);
+            next_due = Instant::now();
+        }
         let wait = next_due.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         match cap.grab(wait.as_millis().min(50) as u32)? {
             Grab::New => {
@@ -783,6 +921,9 @@ fn connection(
             if !session_is_active() {
                 info!("another Windows user is at the screen; disconnecting");
                 break Outcome::Inactive;
+            }
+            if display_paused() {
+                break Outcome::DisplaysOff;
             }
         }
     };
