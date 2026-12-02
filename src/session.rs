@@ -372,13 +372,31 @@ fn cursor_thread(
     stop: Arc<AtomicBool>,
     events: Sender<Event>,
     poll: Duration,
+    device: Arc<Mutex<String>>,
 ) {
     let mut last: Option<CursorPos> = None;
+    let mut last_refresh = std::time::Instant::now();
     let mut last_handle = None;
     // Re-send a still pointer now and then: a lost first datagram would
     // otherwise leave the UDP channel unacknowledged and abandoned (§6.3).
     let mut last_sent = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        // The streamed monitor can move on the desktop (layout changed in
+        // Settings, a monitor added): follow it so the pointer and touch map right.
+        if last_refresh.elapsed() >= Duration::from_millis(300) {
+            last_refresh = std::time::Instant::now();
+            let name = device.lock().unwrap().clone();
+            if !name.is_empty() {
+                if let Some(m) = crate::display::monitors().into_iter().find(|m| m.device_name == name) {
+                    let mut cur = rect.lock().unwrap();
+                    let c = *cur;
+                    if (c.left, c.top, c.right, c.bottom) != (m.rect.left, m.rect.top, m.rect.right, m.rect.bottom) {
+                        *cur = m.rect;
+                        resend.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         let r = *rect.lock().unwrap();
         let (pos, handle) = cursor::poll(&r);
         if resend.swap(false, Ordering::Relaxed) {
@@ -506,6 +524,7 @@ fn connection(
     });
     let force_idr = Arc::new(AtomicBool::new(true));
     let cursor_rect = Arc::new(Mutex::new(RECT::default()));
+    let cursor_device = Arc::new(Mutex::new(String::new()));
     let cursor_resend = Arc::new(AtomicBool::new(false));
     let cursor_stop = Arc::new(AtomicBool::new(false));
     let mut cursor_handle: Option<JoinHandle<()>> = None;
@@ -570,21 +589,25 @@ fn connection(
                 SenderAction::RequestKeyframe => force_idr.store(true, Ordering::Relaxed),
                 SenderAction::Touch(t) => {
                     if let Some(i) = injector.as_mut() {
+                        i.set_rect(*cursor_rect.lock().unwrap());
                         i.touch(&t)
                     }
                 }
                 SenderAction::Scroll(s) => {
                     if let Some(i) = injector.as_mut() {
+                        i.set_rect(*cursor_rect.lock().unwrap());
                         i.scroll(&s)
                     }
                 }
                 SenderAction::Pencil(p) => {
                     if let Some(i) = injector.as_mut() {
+                        i.set_rect(*cursor_rect.lock().unwrap());
                         i.pencil(&p)
                     }
                 }
                 SenderAction::Proximity(p) => {
                     if let Some(i) = injector.as_mut() {
+                        i.set_rect(*cursor_rect.lock().unwrap());
                         i.proximity(&p)
                     }
                 }
@@ -675,15 +698,16 @@ fn connection(
                     frames_per_second: fps,
                 }));
                 *cursor_rect.lock().unwrap() = monitor.rect;
+                *cursor_device.lock().unwrap() = monitor.device_name.clone();
                 cursor_resend.store(true, Ordering::Relaxed);
                 match injector.as_mut() {
                     Some(i) => i.set_rect(monitor.rect),
                     None => injector = Some(Injector::new(monitor.rect)),
                 }
                 if cursor_handle.is_none() {
-                    let (r, s, st, t) = (cursor_rect.clone(), cursor_resend.clone(), cursor_stop.clone(), tx.clone());
+                    let (r, s, st, t, dev) = (cursor_rect.clone(), cursor_resend.clone(), cursor_stop.clone(), tx.clone(), cursor_device.clone());
                     let poll = Duration::from_millis(if opts.power_saving { 16 } else { 8 });
-                    cursor_handle = Some(std::thread::spawn(move || cursor_thread(r, s, st, t, poll)));
+                    cursor_handle = Some(std::thread::spawn(move || cursor_thread(r, s, st, t, poll, dev)));
                 }
                 force_idr.store(true, Ordering::Relaxed);
                 pipeline = Some(Pipeline::start(
