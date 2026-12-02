@@ -1,5 +1,7 @@
-// Icons: 1 = app / waiting, 2 = streaming, 3 = warning (see packaging/make_icons.py).
-1 ICON "opendisplay.ico"
+// Icons: APPICON = exe/app icon (Mac app icon, packaging/make_app_icon.ps1), 1 = tray waiting, 2 = tray streaming, 3 = tray warning (packaging/make_icons.py).
+// The named APPICON sorts first in the resource table, so Explorer shows it as the exe icon.
+APPICON ICON "app.ico"
+1 ICON "waiting.ico"
 2 ICON "active.ico"
 3 ICON "warning.ico"
 
