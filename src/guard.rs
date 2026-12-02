@@ -43,15 +43,22 @@ pub struct Guard {
     stop: Arc<AtomicBool>,
     wanted: Arc<Mutex<Option<Wanted>>>,
     handle: Option<JoinHandle<()>>,
+    last_pos: Arc<Mutex<Option<(i32, i32)>>>,
 }
 
 impl Guard {
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wanted = Arc::new(Mutex::new(None));
-        let (s, w) = (stop.clone(), wanted.clone());
-        let handle = std::thread::Builder::new().name("display-guard".into()).spawn(move || watch(s, w)).ok();
-        Self { stop, wanted, handle }
+        let last_pos = Arc::new(Mutex::new(None));
+        let (s, w, lp) = (stop.clone(), wanted.clone(), last_pos.clone());
+        let handle = std::thread::Builder::new().name("display-guard".into()).spawn(move || watch(s, w, lp)).ok();
+        Self { stop, wanted, handle, last_pos }
+    }
+
+    /// Top-left corner the virtual monitor had the last time the guard looked.
+    pub fn last_position(&self) -> Option<(i32, i32)> {
+        *self.last_pos.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_wanted(&self, w: Wanted) {
@@ -79,7 +86,7 @@ fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) {
     }
 }
 
-fn watch(stop: Arc<AtomicBool>, wanted: Arc<Mutex<Option<Wanted>>>) {
+fn watch(stop: Arc<AtomicBool>, wanted: Arc<Mutex<Option<Wanted>>>, last_pos: Arc<Mutex<Option<(i32, i32)>>>) {
     let mut snapshot = take_windows();
     let mut prev_active = active_set(&display::real_targets());
     let mut last_fix: Option<Instant> = None;
@@ -88,6 +95,11 @@ fn watch(stop: Arc<AtomicBool>, wanted: Arc<Mutex<Option<Wanted>>>) {
         sleep_unless_stopped(&stop, Duration::from_secs(1));
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if let Some(w) = wanted.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            if let Some(m) = display::monitors().into_iter().find(|m| m.device_name == w.device_name) {
+                *last_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((m.rect.left, m.rect.top));
+            }
         }
         let state = display::real_targets();
         // A real monitor that is still connected but no longer on the desktop.
@@ -163,6 +175,56 @@ fn take_windows() -> Vec<Win> {
         let _ = EnumWindows(Some(collect), LPARAM(&mut v as *mut Vec<Win> as isize));
     }
     v
+}
+
+/// A window that sat on a monitor: position relative to the monitor's origin.
+pub struct SavedWindow {
+    hwnd: isize,
+    dx: i32,
+    dy: i32,
+    zoomed: bool,
+}
+
+/// Remembers the windows whose top-left corner lies on `monitor` (desktop rect).
+pub fn save_windows_on(monitor: &RECT) -> Vec<SavedWindow> {
+    take_windows()
+        .into_iter()
+        .filter(|w| {
+            w.rect.left >= monitor.left - 8
+                && w.rect.left < monitor.right
+                && w.rect.top >= monitor.top - 8
+                && w.rect.top < monitor.bottom
+        })
+        .map(|w| SavedWindow {
+            hwnd: w.hwnd,
+            dx: w.rect.left - monitor.left,
+            dy: w.rect.top - monitor.top,
+            zoomed: unsafe { IsZoomed(HWND(w.hwnd as *mut core::ffi::c_void)).as_bool() },
+        })
+        .collect()
+}
+
+/// Puts saved windows back onto the monitor, wherever it sits now.
+pub fn restore_windows_on(saved: &[SavedWindow], monitor: &RECT) -> usize {
+    let mut n = 0;
+    for w in saved {
+        let hwnd = HWND(w.hwnd as *mut core::ffi::c_void);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            if w.zoomed {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if SetWindowPos(hwnd, None, monitor.left + w.dx, monitor.top + w.dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+                n += 1;
+                if w.zoomed {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+        }
+    }
+    n
 }
 
 /// Moves windows that are no longer where the snapshot saw them back.

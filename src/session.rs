@@ -165,6 +165,13 @@ pub fn run(target: Target, backend: Box<dyn DisplayBackend>, opts: Options, stop
                 if failures == 1 || failures % 10 == 0 {
                     warn!("{e:#}");
                 }
+                // The receiver is gone (cable pulled, app closed hard): take the
+                // virtual monitor off the desktop so windows and the mouse do
+                // not get stranded on it. Short drops redial before this.
+                if failures == 3 {
+                    info!("receiver unreachable; detaching the virtual monitor");
+                    release();
+                }
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }

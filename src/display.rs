@@ -360,6 +360,51 @@ fn source_name_of(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     }
 }
 
+/// Place a monitor's top-left corner at `(x, y)` in the desktop through the
+/// display configuration API (exact; ChangeDisplaySettingsEx may shift it).
+/// Not saved to the display database.
+fn move_monitor(device_name: &str, x: i32, y: i32) -> Result<()> {
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            bail!("GetDisplayConfigBufferSizes failed");
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
+            bail!("QueryDisplayConfig failed");
+        }
+        paths.truncate(np as usize);
+        modes.truncate(nm as usize);
+        let Some(p) = paths.iter().find(|p| source_name_of(p).as_deref() == Some(device_name)) else {
+            bail!("{device_name} is not an active display path");
+        };
+        let idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+        let Some(mi) = modes.get_mut(idx).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) else {
+            bail!("{device_name} has no source mode");
+        };
+        mi.Anonymous.sourceMode.position = windows::Win32::Foundation::POINTL { x, y };
+        // First without letting Windows adjust anything: exact or an error.
+        let r = SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION,
+        );
+        if r != 0 {
+            info!("SetDisplayConfig(move to {x},{y}) without changes failed: error {r}; allowing changes");
+            let r = SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            );
+            if r != 0 {
+                bail!("SetDisplayConfig(move {device_name}) failed: error {r}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Add the virtual monitor to the desktop next to the current monitors.
 /// Tries, in order: an explicit configuration (the current active paths plus
 /// the virtual one on a free source, which also undoes a duplicate/clone),
@@ -535,11 +580,37 @@ pub fn extend_all() -> Result<()> {
 pub struct VirtualMonitor {
     attached: Option<String>,
     guard: Option<crate::guard::Guard>,
+    saved: Vec<crate::guard::SavedWindow>,
+    /// Where the virtual monitor sat in the desktop layout (top-left corner).
+    pos: Option<(i32, i32)>,
+    /// Where the monitor was after the last attach (what Windows made of `pos`).
+    applied: Option<(i32, i32)>,
+}
+
+fn position_file() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OpenDisplay");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("virtual-position.txt"))
+}
+
+fn save_position((x, y): (i32, i32)) {
+    if let Some(f) = position_file() {
+        let _ = std::fs::write(f, format!("{x} {y}"));
+    }
+}
+
+fn load_position() -> Option<(i32, i32)> {
+    let s = std::fs::read_to_string(position_file()?).ok()?;
+    let mut it = s.split_whitespace().map(|v| v.parse::<i32>());
+    match (it.next(), it.next()) {
+        (Some(Ok(x)), Some(Ok(y))) => Some((x, y)),
+        _ => None,
+    }
 }
 
 impl VirtualMonitor {
     pub fn new() -> Self {
-        Self { attached: None, guard: None }
+        Self { attached: None, guard: None, saved: Vec::new(), pos: None, applied: None }
     }
 }
 
@@ -607,15 +678,62 @@ impl DisplayBackend for VirtualMonitor {
                 scale_percent: (mode.scale * 100.0).round() as u32,
             });
         }
+        // Put the monitor where the user arranged it last time.
+        if self.pos.is_none() {
+            self.pos = load_position();
+        }
+        if let Some((x, y)) = self.pos {
+            info!("virtual monitor is at {:?}, wanted {:?}", (m.rect.left, m.rect.top), (x, y));
+            if (m.rect.left, m.rect.top) != (x, y) {
+                for attempt in 1..=3 {
+                    if let Err(e) = move_monitor(&m.device_name, x, y) {
+                        tracing::warn!("restoring the monitor position failed: {e:#}");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    let now = monitors().into_iter().find(|v| v.device_name == m.device_name).map(|v| (v.rect.left, v.rect.top));
+                    info!("virtual monitor is now at {now:?} (attempt {attempt})");
+                    if now == Some((x, y)) {
+                        break;
+                    }
+                }
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(300));
-        monitors()
+        let m = monitors()
             .into_iter()
             .find(|x| x.device_name == m.device_name)
-            .context("the virtual monitor went away")
+            .context("the virtual monitor went away")?;
+        self.applied = Some((m.rect.left, m.rect.top));
+        if !self.saved.is_empty() {
+            let saved = std::mem::take(&mut self.saved);
+            let n = crate::guard::restore_windows_on(&saved, &m.rect);
+            info!("moved {n} window(s) back onto the virtual monitor");
+        }
+        Ok(m)
     }
     fn release(&mut self) {
+        let tracked = self.guard.as_ref().and_then(|g| g.last_position());
         self.guard = None;
         if let Some(name) = self.attached.take() {
+            // Remember what sat on the iPad so it can go back there next time.
+            if let Some(m) = monitors().into_iter().find(|m| m.device_name == name) {
+                let p = (m.rect.left, m.rect.top);
+                info!("virtual monitor position at release: {p:?}, last seen by the guard: {tracked:?}");
+                let p = tracked.unwrap_or(p);
+                // Only a position the user changed counts. Where Windows put
+                // the monitor after attaching must not replace the saved one.
+                if Some(p) == self.applied {
+                    info!("position not changed by the user; keeping the saved one");
+                } else {
+                    self.pos = Some(p);
+                    save_position(p);
+                }
+                let saved = crate::guard::save_windows_on(&m.rect);
+                if !saved.is_empty() {
+                    info!("remembering {} window(s) on {name}", saved.len());
+                    self.saved = saved;
+                }
+            }
             if let Err(e) = detach(&name) {
                 tracing::warn!("{e:#}");
             }
