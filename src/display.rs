@@ -475,6 +475,47 @@ fn attach_virtual(mode: &OutputMode, loud: bool) {
     }
 }
 
+/// Real (non-virtual) monitors that are connected, with whether each is on the
+/// desktop. Keyed by the monitor device path.
+pub fn real_targets() -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    unsafe {
+        let (mut np, mut nm) = (0u32, 0u32);
+        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut np, &mut nm).is_err() {
+            return out;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ALL_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
+            return out;
+        }
+        for p in &paths[..np as usize] {
+            if !p.targetInfo.targetAvailable.as_bool() {
+                continue;
+            }
+            let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            tgt.header.size = size_of_val(&tgt) as u32;
+            tgt.header.adapterId = p.targetInfo.adapterId;
+            tgt.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
+                continue;
+            }
+            let friendly = from_wide(&tgt.monitorFriendlyDeviceName);
+            let path = from_wide(&tgt.monitorDevicePath);
+            if path.is_empty() || looks_virtual_path(&friendly, &path) {
+                continue;
+            }
+            let active = p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+            match out.iter_mut().find(|(q, _)| *q == path) {
+                Some(e) => e.1 |= active,
+                None => out.push((path, active)),
+            }
+        }
+    }
+    out
+}
+
 /// Re-extends the desktop onto every connected monitor (Win+P "Extend").
 /// Installing the virtual display driver can leave Windows with only the new
 /// monitor active, which blanks the real screens; this undoes that. It needs no
@@ -493,16 +534,21 @@ pub fn extend_all() -> Result<()> {
 /// taken off the desktop again when the session ends.
 pub struct VirtualMonitor {
     attached: Option<String>,
+    guard: Option<crate::guard::Guard>,
 }
 
 impl VirtualMonitor {
     pub fn new() -> Self {
-        Self { attached: None }
+        Self { attached: None, guard: None }
     }
 }
 
 impl DisplayBackend for VirtualMonitor {
     fn ensure(&mut self, mode: &OutputMode) -> Result<Monitor> {
+        // Start before attaching: it snapshots the open windows first.
+        if self.guard.is_none() && crate::guard::enabled() {
+            self.guard = Some(crate::guard::Guard::start());
+        }
         let m = match attached_virtual() {
             Some(m) => m,
             None => {
@@ -552,6 +598,15 @@ impl DisplayBackend for VirtualMonitor {
         if let Err(e) = set_scaling(&m.device_name, (mode.scale * 100.0).round() as u32) {
             tracing::warn!("{e:#}");
         }
+        if let Some(g) = &self.guard {
+            g.set_wanted(crate::guard::Wanted {
+                device_name: m.device_name.clone(),
+                width: w,
+                height: h,
+                hz: mode.hz,
+                scale_percent: (mode.scale * 100.0).round() as u32,
+            });
+        }
         std::thread::sleep(std::time::Duration::from_millis(300));
         monitors()
             .into_iter()
@@ -559,6 +614,7 @@ impl DisplayBackend for VirtualMonitor {
             .context("the virtual monitor went away")
     }
     fn release(&mut self) {
+        self.guard = None;
         if let Some(name) = self.attached.take() {
             if let Err(e) = detach(&name) {
                 tracing::warn!("{e:#}");

@@ -4,7 +4,7 @@
 //! implemented by the upstream `opendisplay-proto`/`opendisplay-session` crates.
 
 use opendisplay_win::app::{self, RunConfig, SingleInstance};
-use opendisplay_win::{capture, desktop, discover, display, driver, encoder, usbmux};
+use opendisplay_win::{capture, desktop, discover, display, driver, encoder, guard, usbmux};
 
 use std::io::Write;
 use std::sync::Arc;
@@ -72,6 +72,9 @@ struct RunArgs {
     /// Battery saver: 30 fps cap, lower bitrate, fastest encoder preset.
     #[arg(long)]
     battery_saver: bool,
+    /// Do not re-extend the desktop when Windows drops a real monitor.
+    #[arg(long)]
+    no_auto_extend: bool,
     /// Stop after this many seconds (scripted tests).
     #[arg(long = "for", value_name = "SECONDS")]
     duration: Option<f64>,
@@ -214,7 +217,8 @@ fn main() {
 }
 
 fn run(args: RunArgs, silent: bool) -> Result<()> {
-    let RunArgs { to, display, resize, scale, max_fps, bitrate, software_encoder, stay, wait, battery_saver, duration } = args;
+    let RunArgs { to, display, resize, scale, max_fps, bitrate, software_encoder, stay, wait, battery_saver, no_auto_extend, duration } = args;
+    guard::set_enabled(!no_auto_extend);
     let stop = STOP.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
     unsafe {
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), true);

@@ -14,6 +14,7 @@ pub mod discover;
 pub mod display;
 pub mod driver;
 pub mod encoder;
+pub mod guard;
 pub mod input;
 #[allow(dead_code)]
 pub mod latest;
