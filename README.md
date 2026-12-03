@@ -289,3 +289,5 @@ release zip in `dist/`.
 
 Original work by vhdlmike-labs, fork changes by Börni (burni2001).
 GPL-3.0-only, like OpenDisplay, from which the protocol crates and `desktop.rs`/`latest.rs` come.
+
+Built on [peetzweg/opendisplay](https://github.com/peetzweg/opendisplay): this fork depends on its `opendisplay-proto` and `opendisplay-session` crates.

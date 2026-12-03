@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>OpenDisplay for Windows</title>
+  <defs>
+    <clipPath id="tile"><rect x="7.68" y="7.68" width="240.64" height="240.64" rx="51.98"/></clipPath>
+  </defs>
+  <rect id="tile-bg" x="7.68" y="7.68" width="240.64" height="240.64" rx="51.98" fill="#ffffff"/>
+  <g id="glyph" clip-path="url(#tile)">
+    <g id="windows-logo" fill="#0078d4">
+      <polygon points="76.6 43.6 113.3 43.6 113.3 108.1 48.8 108.1 48.8 59 76.6 59"/>
+      <rect x="121.4" y="43.6" width="64.2" height="64.5"/>
+      <rect x="48.8" y="116.2" width="64.5" height="64.4"/>
+      <polygon points="121.4 116.2 185.6 116.2 185.6 158.8 148 158.8 148 180.6 121.4 180.6"/>
+    </g>
+    <g fill="none" stroke="#111111" stroke-width="17.07">
+      <path id="back-monitor" d="M68.05 67.55V41.9A17.1 17.1 0 0 1 85.15 24.8H300"/>
+      <path id="back-monitor-bottom" d="M148 167.3H245.1"/>
+      <path id="front-monitor" d="M-20 67.55H130.8A17.1 17.1 0 0 1 147.9 84.65V178.9A17.1 17.1 0 0 1 130.8 196H-20"/>
+      <path id="stand" d="M-20 227.35H168.05" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>

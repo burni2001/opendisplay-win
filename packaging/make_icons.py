@@ -5,8 +5,9 @@ with a gap around it) whose front screen colour shows the state. Pure Python
   waiting.ico  grey front screen   - waiting for a device
   active.ico   blue front screen   - streaming (second screen)
   warning.ico  amber front screen  - mirroring / problem
-The app icon (assets/app.ico) is made by make_app_icon.ps1."""
-import struct, sys, zlib, os
+  app.ico      the exe/app icon: glyph U+EBC6 on a white tile with the blue
+               Windows 11 logo under the monitor frames"""
+import math, struct, sys, zlib, os
 
 SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 OUTLINE = (232, 234, 237)
@@ -75,6 +76,82 @@ def render(n, screen):
                 out += b"\0\0\0\0"
     return bytes(out)
 
+# App icon: glyph U+EBC6 of Segoe Fluent Icons in black on a white tile, with
+# the blue Windows 11 logo under both monitor frames. Geometry in the 256 px
+# units of app-icon.svg (keep the two in sync); the glyph is cut off by the tile.
+TILE = (255, 255, 255)
+INK = (17, 17, 17)
+LOGO_BLUE = (0, 120, 212)
+SW = 17.07                      # stroke width
+HALF = SW / 2
+R = 17.1                        # corner radius of the monitor frames (centre line)
+FX0, FX1, FY0, FY1 = -20.0, 147.9, 67.55, 196.0     # front monitor centre line
+BX, BY = 68.05, 24.8                                  # back monitor: left edge x, top edge y
+
+def _seg(px, py, x0, y0, x1, y1, round_cap=False):
+    """Distance to a straight segment; butt caps (inf beyond the ends) unless round_cap."""
+    dx, dy = x1 - x0, y1 - y0
+    t = ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)
+    if not round_cap and not 0 <= t <= 1:
+        return 1e9
+    t = min(max(t, 0), 1)
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+
+def _arc(px, py, cx, cy, sx, sy):
+    """Distance to a quarter circle (radius R) in the quadrant given by the signs sx, sy."""
+    if (px - cx) * sx < 0 or (py - cy) * sy < 0:
+        return 1e9
+    return abs(math.hypot(px - cx, py - cy) - R)
+
+def _ink(px, py):
+    d = min(
+        # back monitor: left edge, corner, top edge (runs off the tile)
+        _seg(px, py, BX, FY0, BX, BY + R), _arc(px, py, BX + R, BY + R, -1, -1), _seg(px, py, BX + R, BY, 300, BY),
+        # back monitor: bottom edge, right of the front monitor
+        _seg(px, py, 148, 167.3, 245.1, 167.3),
+        # front monitor: top, corners, right, bottom (left side runs off the tile)
+        _seg(px, py, FX0, FY0, FX1 - R, FY0), _arc(px, py, FX1 - R, FY0 + R, 1, -1),
+        _seg(px, py, FX1, FY0 + R, FX1, FY1 - R), _arc(px, py, FX1 - R, FY1 - R, 1, 1),
+        _seg(px, py, FX1 - R, FY1, FX0, FY1),
+        # stand line, round caps
+        _seg(px, py, -20, 227.35, 168.05, 227.35, True),
+    )
+    return d <= HALF
+
+def _logo(px, py):
+    if 48.8 <= px <= 113.3 and 43.6 <= py <= 108.1:           # top left (cut by the back monitor)
+        return not (px < 76.6 and py < 59)
+    if 121.4 <= px <= 185.6 and 43.6 <= py <= 108.1:          # top right
+        return True
+    if 48.8 <= px <= 113.3 and 116.2 <= py <= 180.6:          # bottom left
+        return True
+    if 121.4 <= px <= 185.6 and 116.2 <= py <= 158.8:         # bottom right, above the back monitor's edge
+        return True
+    return 121.4 <= px <= 148 and 158.8 <= py <= 180.6        # bottom right, inside the front monitor
+
+def render_app(n):
+    ss = 4
+    out = bytearray()
+    for y in range(n):
+        out.append(0)
+        for x in range(n):
+            acc = [0, 0, 0, 0]
+            for j in range(ss):
+                for i in range(ss):
+                    px, py = (x + (i + 0.5) / ss) / n * 256, (y + (j + 0.5) / ss) / n * 256
+                    if not rrect(px, py, 7.68, 7.68, 248.32, 248.32, 51.98):
+                        continue
+                    c = INK if _ink(px, py) else LOGO_BLUE if _logo(px, py) else TILE
+                    acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; acc[3] += 255
+            k = ss * ss
+            a = acc[3] // k
+            if a:
+                cov = acc[3] / 255
+                out += bytes([int(acc[0] / cov), int(acc[1] / cov), int(acc[2] / cov), a])
+            else:
+                out += b"\0\0\0\0"
+    return bytes(out)
+
 def png(n, rgba):
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
@@ -98,4 +175,5 @@ if __name__ == "__main__":
         open(os.path.join(outdir, name + ".ico"), "wb").write(ico(imgs))
         if len(sys.argv) > 2:  # 32 px PNGs for the README's state table
             open(os.path.join(sys.argv[2], f"state-{name}.png"), "wb").write(imgs[3][1])
+    open(os.path.join(outdir, "app.ico"), "wb").write(ico([(n, png(n, render_app(n))) for n in SIZES]))
     print("icons written to", outdir)
