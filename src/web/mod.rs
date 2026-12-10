@@ -34,6 +34,8 @@ pub struct WebConfig {
     /// Approximate width of the streamed picture; the GPU halves the monitor
     /// image until it is about this wide.
     pub picture_width: u32,
+    /// Windows scaling of the virtual monitor (2.0 = 200%).
+    pub scale: f64,
     pub port: u16,
     pub fps: u32,
     pub quality: u8,
@@ -82,7 +84,7 @@ fn lan_ip() -> Option<IpAddr> {
 pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
     let mut backend = crate::app::backend(&cfg.display, None);
     let monitor = backend
-        .ensure(&OutputMode { width: cfg.width, height: cfg.height, hz: 60, scale: 1.0 })
+        .ensure(&OutputMode { width: cfg.width, height: cfg.height, hz: 60, scale: cfg.scale })
         .context("preparing the monitor to stream")?;
     info!("web mode: streaming {} ({}) via {}", monitor.device_name, monitor.friendly, backend.name());
 

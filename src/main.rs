@@ -141,6 +141,9 @@ enum Command {
         /// image is halved on the GPU until it is about this wide).
         #[arg(long, default_value_t = 1400)]
         picture_width: u32,
+        /// Windows scaling of the virtual monitor, e.g. 2 = 200% (text size on the iPad).
+        #[arg(long, default_value_t = 2.0)]
+        scale: f64,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         #[arg(long, default_value_t = 30)]
@@ -339,14 +342,14 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::InstallDriver => driver::install()?,
         Command::UninstallDriver => driver::uninstall()?,
         Command::Screenshot { display, out } => screenshot(&display, &out)?,
-        Command::Web { display, width, height, picture_width, port, fps, quality, pin } => {
+        Command::Web { display, width, height, picture_width, scale, port, fps, quality, pin } => {
             guard::set_enabled(true);
             let stop = STOP.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
             unsafe {
                 let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), true);
             }
             let _instance = SingleInstance::acquire()?;
-            let cfg = opendisplay_win::web::WebConfig { display, width, height, picture_width, port, fps, quality: quality.clamp(1, 100), pin };
+            let cfg = opendisplay_win::web::WebConfig { display, width, height, picture_width, scale, port, fps, quality: quality.clamp(1, 100), pin };
             let r = opendisplay_win::web::run(&cfg, stop);
             CLEANED_UP.store(true, Ordering::Relaxed);
             r?;
