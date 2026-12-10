@@ -78,7 +78,7 @@ For an iPad that can no longer install the OpenDisplay app (the app needs iOS/iP
    full-screen app without the Safari bar.
 
 Touch moves the mouse (tap = click, drag = drag), two fingers scroll. The picture is sent as JPEG
-frames, tuned with `--width/--height` (default 1280x960), `--fps` (30) and `--quality` (75). Compared
+frames, tuned with `--picture-width` (default 1400; the virtual monitor itself is 2752x2064), `--fps` (30) and `--quality` (75). Compared
 with the app there is no Apple Pencil pressure, no mouse pointer on the picture and no USB; use Wi-Fi.
 Anyone on the network with the address (it contains a random access code) can control the PC, so only
 use it on a network you trust. Written for Safari 12 (iPad Air 1, iOS 12.5).

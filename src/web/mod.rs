@@ -31,6 +31,9 @@ pub struct WebConfig {
     /// Size of the virtual monitor (and of the JPEG), in pixels.
     pub width: u32,
     pub height: u32,
+    /// Approximate width of the streamed picture; the GPU halves the monitor
+    /// image until it is about this wide.
+    pub picture_width: u32,
     pub port: u16,
     pub fps: u32,
     pub quality: u8,
@@ -123,10 +126,10 @@ pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
         let cshared = shared.clone();
         let cstop = stop.clone();
         let device = monitor.device_name.clone();
-        let (w, h, fps, quality) = (cfg.width, cfg.height, cfg.fps.max(1), cfg.quality);
+        let (w, fps, quality) = (cfg.picture_width, cfg.fps.max(1), cfg.quality);
         let capture_thread = std::thread::Builder::new()
             .name("web-capture".into())
-            .spawn(move || capture_loop(&device, rect, w, h, fps, quality, &cshared, &cstop))?;
+            .spawn(move || capture_loop(&device, rect, w, fps, quality, &cshared, &cstop))?;
 
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -161,12 +164,11 @@ pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_loop(device: &str, rect: RECT, out_w: u32, out_h: u32, fps: u32, quality: u8, shared: &Shared, stop: &AtomicBool) {
+fn capture_loop(device: &str, rect: RECT, out_w: u32, fps: u32, quality: u8, shared: &Shared, stop: &AtomicBool) {
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut cap: Option<Capturer> = None;
-    let mut staging: Option<ID3D11Texture2D> = None;
+    let mut reader: Option<Reader> = None;
     let mut bgra: Vec<u8> = Vec::new();
-    let mut scaled: Vec<u8> = Vec::new();
     let mut scratch: Vec<u8> = Vec::new();
     let mut dirty = false;
     let mut next_due = Instant::now();
@@ -176,7 +178,7 @@ fn capture_loop(device: &str, rect: RECT, out_w: u32, out_h: u32, fps: u32, qual
             match Capturer::new(device) {
                 Ok(c) => {
                     info!("web capture on {} ({}x{})", c.gpu.adapter, c.width, c.height);
-                    staging = None;
+                    reader = None;
                     dirty = true;
                     cap = Some(c);
                 }
@@ -214,18 +216,26 @@ fn capture_loop(device: &str, rect: RECT, out_w: u32, out_h: u32, fps: u32, qual
         dirty = false;
         last_cursor = cursor;
         let started = Instant::now();
-        let (w, h) = (c.width, c.height);
-        if let Err(e) = read_back(c, &mut staging, &mut bgra) {
+        if reader.is_none() {
+            match Reader::new(c, out_w) {
+                Ok(r) => {
+                    info!("web picture {}x{} (capture {}x{})", r.width, r.height, c.width, c.height);
+                    reader = Some(r);
+                }
+                Err(e) => {
+                    warn!("readback setup: {e:#}");
+                    cap = None;
+                    continue;
+                }
+            }
+        }
+        let rd = reader.as_ref().expect("reader");
+        if let Err(e) = rd.read(c, &mut bgra) {
             debug!("read back: {e:#}");
             cap = None;
             continue;
         }
-        let (data, dw, dh): (&[u8], u32, u32) = if (w, h) == (out_w, out_h) {
-            (&bgra, w, h)
-        } else {
-            scale_box(&bgra, w, h, out_w, out_h, &mut scaled);
-            (&scaled, out_w, out_h)
-        };
+        let (data, dw, dh): (&[u8], u32, u32) = (&bgra, rd.width, rd.height);
         if let Some((cx, cy)) = cursor {
             let (rw, rh) = ((rect.right - rect.left).max(1) as i64, (rect.bottom - rect.top).max(1) as i64);
             let x = (cx as i64 * dw as i64 / rw) as i32;
@@ -309,65 +319,86 @@ fn draw_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
     }
 }
 
-/// Copy the captured BGRA image into `out` (tightly packed).
-fn read_back(cap: &Capturer, staging: &mut Option<ID3D11Texture2D>, out: &mut Vec<u8>) -> Result<()> {
-    let (w, h) = (cap.width as usize, cap.height as usize);
-    unsafe {
-        if staging.is_none() {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            cap.frame.GetDesc(&mut desc);
+/// Reads the captured image back to the CPU, halved on the GPU (mip chain)
+/// while it is much larger than `target_w`: a 2752x2064 virtual monitor would
+/// otherwise cost ~22 MB of readback and JPEG work per frame.
+struct Reader {
+    level: u32,
+    width: u32,
+    height: u32,
+    mip: Option<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    staging: ID3D11Texture2D,
+}
+
+impl Reader {
+    fn new(cap: &Capturer, target_w: u32) -> Result<Self> {
+        let mut level = 0u32;
+        while level < 3
+            && (cap.width >> (level + 1)) as f64 >= target_w as f64 * 0.9
+            && (cap.height >> (level + 1)) >= 64
+        {
+            level += 1;
+        }
+        let (width, height) = ((cap.width >> level).max(1), (cap.height >> level).max(1));
+        unsafe {
+            let mut src = D3D11_TEXTURE2D_DESC::default();
+            cap.frame.GetDesc(&mut src);
+            let mip = if level > 0 {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    MipLevels: 0,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+                    ..src
+                };
+                let mut t = None;
+                cap.gpu.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+                let t = t.context("no mip texture")?;
+                let mut srv = None;
+                cap.gpu.device.CreateShaderResourceView(&t, None, Some(&mut srv))?;
+                Some((t, srv.context("no shader view")?))
+            } else {
+                None
+            };
             let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 MiscFlags: 0,
-                ..desc
+                ..src
             };
-            let mut t = None;
-            cap.gpu.device.CreateTexture2D(&desc, None, Some(&mut t))?;
-            *staging = Some(t.context("no staging texture")?);
+            let mut st = None;
+            cap.gpu.device.CreateTexture2D(&desc, None, Some(&mut st))?;
+            Ok(Self { level, width, height, mip, staging: st.context("no staging texture")? })
         }
-        let st = staging.as_ref().expect("staging");
-        cap.gpu.context.CopyResource(st, &cap.frame);
-        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        cap.gpu.context.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        out.resize(w * h * 4, 0);
-        for y in 0..h {
-            let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
-            out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
-        }
-        cap.gpu.context.Unmap(st, 0);
     }
-    Ok(())
-}
 
-/// Box-filter downscale (or nearest upscale) of BGRA, for a mirrored screen
-/// whose size differs from the JPEG size.
-fn scale_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, out: &mut Vec<u8>) {
-    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    out.resize(dw * dh * 4, 0);
-    for dy in 0..dh {
-        let y0 = dy * sh / dh;
-        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
-        for dx in 0..dw {
-            let x0 = dx * sw / dw;
-            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
-            let mut acc = [0u32; 3];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = (y * sw + x) * 4;
-                    acc[0] += src[p] as u32;
-                    acc[1] += src[p + 1] as u32;
-                    acc[2] += src[p + 2] as u32;
+    /// Copy the latest image into `out` (tightly packed BGRA, `width`x`height`).
+    fn read(&self, cap: &Capturer, out: &mut Vec<u8>) -> Result<()> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        unsafe {
+            match &self.mip {
+                Some((tex, srv)) => {
+                    cap.gpu.context.CopySubresourceRegion(tex, 0, 0, 0, 0, &cap.frame, 0, None);
+                    cap.gpu.context.GenerateMips(srv);
+                    cap.gpu.context.CopySubresourceRegion(&self.staging, 0, 0, 0, 0, tex, self.level, None);
                 }
+                None => cap.gpu.context.CopyResource(&self.staging, &cap.frame),
             }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let o = (dy * dw + dx) * 4;
-            out[o] = (acc[0] / n) as u8;
-            out[o + 1] = (acc[1] / n) as u8;
-            out[o + 2] = (acc[2] / n) as u8;
-            out[o + 3] = 255;
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            cap.gpu.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            out.resize(w * h * 4, 0);
+            for y in 0..h {
+                let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
+                out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+            }
+            cap.gpu.context.Unmap(&self.staging, 0);
         }
+        Ok(())
     }
 }
 

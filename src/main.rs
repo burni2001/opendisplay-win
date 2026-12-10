@@ -132,11 +132,15 @@ enum Command {
         /// What to stream, as for `run` (`auto`, `virtual`, `primary`, `DISPLAY2`).
         #[arg(long, default_value = "auto")]
         display: String,
-        /// Size of the virtual monitor and of the picture, in pixels.
-        #[arg(long, default_value_t = 1280)]
+        /// Size of the virtual monitor in pixels (a mode the driver offers).
+        #[arg(long, default_value_t = 2752)]
         width: u32,
-        #[arg(long, default_value_t = 960)]
+        #[arg(long, default_value_t = 2064)]
         height: u32,
+        /// Approximate width of the picture sent to the browser (the monitor
+        /// image is halved on the GPU until it is about this wide).
+        #[arg(long, default_value_t = 1400)]
+        picture_width: u32,
         #[arg(long, default_value_t = 8080)]
         port: u16,
         #[arg(long, default_value_t = 30)]
@@ -335,14 +339,14 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::InstallDriver => driver::install()?,
         Command::UninstallDriver => driver::uninstall()?,
         Command::Screenshot { display, out } => screenshot(&display, &out)?,
-        Command::Web { display, width, height, port, fps, quality, pin } => {
+        Command::Web { display, width, height, picture_width, port, fps, quality, pin } => {
             guard::set_enabled(true);
             let stop = STOP.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
             unsafe {
                 let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), true);
             }
             let _instance = SingleInstance::acquire()?;
-            let cfg = opendisplay_win::web::WebConfig { display, width, height, port, fps, quality: quality.clamp(1, 100), pin };
+            let cfg = opendisplay_win::web::WebConfig { display, width, height, picture_width, port, fps, quality: quality.clamp(1, 100), pin };
             let r = opendisplay_win::web::run(&cfg, stop);
             CLEANED_UP.store(true, Ordering::Relaxed);
             r?;
