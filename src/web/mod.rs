@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use opendisplay_proto::control::{Scroll, Touch, TouchPhase};
 use tracing::{debug, info, warn};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
 
 use crate::capture::{Capturer, Grab};
 use crate::desktop::OutputMode;
@@ -124,7 +126,7 @@ pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
         let (w, h, fps, quality) = (cfg.width, cfg.height, cfg.fps.max(1), cfg.quality);
         let capture_thread = std::thread::Builder::new()
             .name("web-capture".into())
-            .spawn(move || capture_loop(&device, w, h, fps, quality, &cshared, &cstop))?;
+            .spawn(move || capture_loop(&device, rect, w, h, fps, quality, &cshared, &cstop))?;
 
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
@@ -158,14 +160,17 @@ pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
     result
 }
 
-fn capture_loop(device: &str, out_w: u32, out_h: u32, fps: u32, quality: u8, shared: &Shared, stop: &AtomicBool) {
+#[allow(clippy::too_many_arguments)]
+fn capture_loop(device: &str, rect: RECT, out_w: u32, out_h: u32, fps: u32, quality: u8, shared: &Shared, stop: &AtomicBool) {
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut cap: Option<Capturer> = None;
     let mut staging: Option<ID3D11Texture2D> = None;
     let mut bgra: Vec<u8> = Vec::new();
     let mut scaled: Vec<u8> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
     let mut dirty = false;
     let mut next_due = Instant::now();
+    let mut last_cursor: Option<(i32, i32)> = None;
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = cap.as_mut() else {
             match Capturer::new(device) {
@@ -198,10 +203,16 @@ fn capture_loop(device: &str, out_w: u32, out_h: u32, fps: u32, quality: u8, sha
             dirty = true;
             continue;
         }
+        // The pointer is not part of the duplicated image: draw it ourselves.
+        let cursor = cursor_in(rect);
+        if cursor != last_cursor {
+            dirty = true;
+        }
         if !dirty || !c.have_frame || Instant::now() < next_due {
             continue;
         }
         dirty = false;
+        last_cursor = cursor;
         let started = Instant::now();
         let (w, h) = (c.width, c.height);
         if let Err(e) = read_back(c, &mut staging, &mut bgra) {
@@ -215,8 +226,18 @@ fn capture_loop(device: &str, out_w: u32, out_h: u32, fps: u32, quality: u8, sha
             scale_box(&bgra, w, h, out_w, out_h, &mut scaled);
             (&scaled, out_w, out_h)
         };
+        if let Some((cx, cy)) = cursor {
+            let (rw, rh) = ((rect.right - rect.left).max(1) as i64, (rect.bottom - rect.top).max(1) as i64);
+            let x = (cx as i64 * dw as i64 / rw) as i32;
+            let y = (cy as i64 * dh as i64 / rh) as i32;
+            scratch.clear();
+            scratch.extend_from_slice(data);
+            draw_cursor(&mut scratch, dw as i32, dh as i32, x, y);
+        }
+        let data: &[u8] = if cursor.is_some() { &scratch } else { data };
         let mut jpeg = Vec::with_capacity(200_000);
-        let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+        let mut enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
         if let Err(e) = enc.encode(data, dw as u16, dh as u16, jpeg_encoder::ColorType::Bgra) {
             warn!("jpeg: {e}");
             continue;
@@ -230,6 +251,61 @@ fn capture_loop(device: &str, out_w: u32, out_h: u32, fps: u32, quality: u8, sha
         let took = started.elapsed();
         debug!("frame encoded in {} ms", took.as_millis());
         next_due = Instant::now() + interval.saturating_sub(took);
+    }
+}
+
+/// The pointer position inside `rect` (monitor pixels), if it is visible there.
+fn cursor_in(rect: RECT) -> Option<(i32, i32)> {
+    let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut ci).ok()? };
+    if ci.flags.0 & CURSOR_SHOWING.0 == 0 {
+        return None;
+    }
+    let (x, y) = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+    (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom).then_some((x - rect.left, y - rect.top))
+}
+
+const ARROW: [&str; 16] = [
+    "X..........",
+    "XX.........",
+    "XoX........",
+    "XooX.......",
+    "XoooX......",
+    "XooooX.....",
+    "XoooooX....",
+    "XooooooX...",
+    "XoooooooX..",
+    "XooooooooX.",
+    "XoooooXXXXX",
+    "XooXooX....",
+    "XoX.XooX...",
+    "XX..XooX...",
+    "X....XooX..",
+    ".....XXXX..",
+];
+
+/// A white arrow with a black outline at (x, y) in a BGRA image, 2x size.
+fn draw_cursor(img: &mut [u8], w: i32, h: i32, x: i32, y: i32) {
+    const S: i32 = 2;
+    for (ry, row) in ARROW.iter().enumerate() {
+        for (rx, c) in row.bytes().enumerate() {
+            let v = match c {
+                b'X' => 0u8,
+                b'o' => 255u8,
+                _ => continue,
+            };
+            for dy in 0..S {
+                for dx in 0..S {
+                    let (px, py) = (x + rx as i32 * S + dx, y + ry as i32 * S + dy);
+                    if px >= 0 && py >= 0 && px < w && py < h {
+                        let o = ((py * w + px) * 4) as usize;
+                        img[o] = v;
+                        img[o + 1] = v;
+                        img[o + 2] = v;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -370,8 +446,43 @@ fn serve(stream: TcpStream, shared: &Shared, stop: &AtomicBool) -> Result<()> {
                 let page = CLIENT_HTML.replace("__KEY__", &shared.key);
                 respond(&mut writer, "200 OK", "text/html; charset=utf-8", "", page.as_bytes())?;
             }
-            ("GET", "/" | "/f") | ("POST", "/i") if !authorized => {
+            ("GET", "/" | "/f" | "/s") | ("POST", "/i") if !authorized => {
                 respond(&mut writer, "403 Forbidden", "text/plain", "", b"wrong access code")?;
+            }
+            ("GET", "/s") => {
+                // Endless multipart stream: Safari decodes it natively, and a
+                // slow client just makes the writes (and so the frames) wait.
+                write!(
+                    writer,
+                    "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=odframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                )?;
+                let mut last = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let jpeg = {
+                        let mut f = shared.frame.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        shared.last_poll.store(shared.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        while f.seq <= last && !stop.load(Ordering::Relaxed) {
+                            let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                            f = shared.changed.wait_timeout(f, left).unwrap().0;
+                        }
+                        if f.seq <= last || f.jpeg.is_empty() {
+                            None
+                        } else {
+                            last = f.seq;
+                            Some(f.jpeg.clone())
+                        }
+                    };
+                    let Some(jpeg) = jpeg else {
+                        shared.last_poll.store(shared.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        continue;
+                    };
+                    write!(writer, "--odframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpeg.len())?;
+                    writer.write_all(&jpeg)?;
+                    writer.write_all(b"\r\n")?;
+                    writer.flush()?;
+                }
+                return Ok(());
             }
             ("GET", "/f") => {
                 let since: u64 = query_get(&req.query, "s").and_then(|s| s.parse().ok()).unwrap_or(0);

@@ -23,7 +23,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hi
   var KEY = "__KEY__";
   var img = document.getElementById("s");
   var msg = document.getElementById("m");
-  var seq = 0, lastUrl = null, failures = 0;
+  var failures = 0;
 
   function layout() {
     var iw = img.naturalWidth, ih = img.naturalHeight;
@@ -39,43 +39,22 @@ html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hi
   window.addEventListener("resize", layout);
   window.addEventListener("orientationchange", function () { setTimeout(layout, 200); });
 
-  function next() {
-    var x = new XMLHttpRequest();
-    x.open("GET", "/f?k=" + KEY + "&s=" + seq + "&_=" + (new Date().getTime()));
-    x.responseType = "blob";
-    x.timeout = 8000;
-    x.onload = function () {
-      if (x.status === 200) {
-        failures = 0;
-        msg.style.display = "none";
-        seq = parseInt(x.getResponseHeader("X-Seq"), 10) || seq;
-        var url = URL.createObjectURL(x.response);
-        img.onload = function () {
-          if (lastUrl) { URL.revokeObjectURL(lastUrl); }
-          lastUrl = url;
-          layout();
-          next();
-        };
-        img.onerror = function () { URL.revokeObjectURL(url); setTimeout(next, 200); };
-        img.src = url;
-      } else if (x.status === 204) {
-        next();
-      } else if (x.status === 403) {
-        msg.style.display = "block";
-        msg.textContent = "Falscher Code. Adresse mit ?k=CODE aus dem PC-Fenster oeffnen.";
-      } else {
-        retry();
-      }
+  // The picture is one endless multipart JPEG stream: Safari decodes it natively.
+  var started = 0;
+  function connect() {
+    started = new Date().getTime();
+    img.onload = function () { failures = 0; msg.style.display = "none"; layout(); };
+    img.onerror = function () {
+      failures++;
+      msg.style.display = "block";
+      msg.textContent = failures > 2 ? "Verbindung verloren, versuche erneut ..." : "Verbinde ...";
+      setTimeout(connect, 1000);
     };
-    x.onerror = retry;
-    x.ontimeout = retry;
-    x.send();
+    img.src = "/s?k=" + KEY + "&_=" + started;
   }
-  function retry() {
-    failures++;
-    if (failures > 2) { msg.style.display = "block"; msg.textContent = "Verbindung verloren, versuche erneut ..."; }
-    setTimeout(next, 1000);
-  }
+  setInterval(layout, 1000);
+  // Wake up from sleep / tab switch: the old stream is dead, start a new one.
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { connect(); } });
 
   // ---- input -------------------------------------------------------------
   var queue = [], sending = false, flushTimer = null;
@@ -149,7 +128,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hi
     if (e.touches.length === 0) { mode = 0; }
   }, { passive: false });
 
-  next();
+  connect();
 })();
 </script>
 </body>
