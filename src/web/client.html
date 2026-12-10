@@ -23,8 +23,7 @@ html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hi
   var KEY = "__KEY__";
   var img = document.getElementById("s");
   var msg = document.getElementById("m");
-  var failures = 0;
-
+  
   function layout() {
     var iw = img.naturalWidth, ih = img.naturalHeight;
     if (!iw || !ih) { return; }
@@ -39,21 +38,57 @@ html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hi
   window.addEventListener("resize", layout);
   window.addEventListener("orientationchange", function () { setTimeout(layout, 200); });
 
-  // The picture is one endless multipart JPEG stream: Safari decodes it natively.
-  var started = 0;
-  function connect() {
-    started = new Date().getTime();
-    img.onload = function () { failures = 0; msg.style.display = "none"; layout(); };
-    img.onerror = function () {
-      failures++;
-      msg.style.display = "block";
-      msg.textContent = failures > 2 ? "Verbindung verloren, versuche erneut ..." : "Verbinde ...";
-      setTimeout(connect, 1000);
+  // Frames are long-polled one by one (Safari 12 shows only the first part of
+  // a multipart stream in an <img>). The next request goes out as soon as a
+  // frame has arrived, so downloading and decoding overlap.
+  var seq = 0, failures = 0, showing = false, pending = null, gen = 0;
+  function show(blob) {
+    if (showing) { pending = blob; return; }
+    showing = true;
+    var url = URL.createObjectURL(blob);
+    img.onload = function () {
+      URL.revokeObjectURL(url);
+      showing = false;
+      layout();
+      if (pending) { var p = pending; pending = null; show(p); }
     };
-    img.src = "/s?k=" + KEY + "&_=" + started;
+    img.onerror = function () { URL.revokeObjectURL(url); showing = false; };
+    img.src = url;
   }
+  function next(g) {
+    if (g !== gen) { return; }
+    var x = new XMLHttpRequest();
+    x.open("GET", "/f?k=" + KEY + "&s=" + seq + "&_=" + (new Date().getTime()));
+    x.responseType = "blob";
+    x.timeout = 8000;
+    x.onload = function () {
+      if (x.status === 200) {
+        failures = 0;
+        msg.style.display = "none";
+        seq = parseInt(x.getResponseHeader("X-Seq"), 10) || seq;
+        next(g);
+        show(x.response);
+      } else if (x.status === 204) {
+        next(g);
+      } else if (x.status === 403) {
+        msg.style.display = "block";
+        msg.textContent = "Falscher Code. Adresse mit ?k=CODE aus dem PC-Fenster oeffnen.";
+      } else {
+        retry(g);
+      }
+    };
+    x.onerror = function () { retry(g); };
+    x.ontimeout = function () { retry(g); };
+    x.send();
+  }
+  function retry(g) {
+    failures++;
+    if (failures > 2) { msg.style.display = "block"; msg.textContent = "Verbindung verloren, versuche erneut ..."; }
+    setTimeout(function () { next(g); }, 1000);
+  }
+  function connect() { gen++; next(gen); }
   setInterval(layout, 1000);
-  // Wake up from sleep / tab switch: the old stream is dead, start a new one.
+  // Back from sleep / tab switch: start a fresh request chain.
   document.addEventListener("visibilitychange", function () { if (!document.hidden) { connect(); } });
 
   // ---- input -------------------------------------------------------------
