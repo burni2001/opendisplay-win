@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>OpenDisplay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<style>
+html, body { margin: 0; padding: 0; height: 100%; background: #000; overflow: hidden;
+  -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+#s { position: absolute; left: 0; top: 0; display: block; }
+#m { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: #888;
+  font: 16px -apple-system, Helvetica, sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<img id="s" alt="" draggable="false">
+<div id="m">Verbinde ...</div>
+<script>
+// ES5 only: this page has to run on Safari 12 (iPad Air 1, iOS 12.5).
+(function () {
+  var KEY = "__KEY__";
+  var img = document.getElementById("s");
+  var msg = document.getElementById("m");
+  var seq = 0, lastUrl = null, failures = 0;
+
+  function layout() {
+    var iw = img.naturalWidth, ih = img.naturalHeight;
+    if (!iw || !ih) { return; }
+    var ww = window.innerWidth, wh = window.innerHeight;
+    var k = Math.min(ww / iw, wh / ih);
+    var w = Math.round(iw * k), h = Math.round(ih * k);
+    img.style.width = w + "px";
+    img.style.height = h + "px";
+    img.style.left = Math.round((ww - w) / 2) + "px";
+    img.style.top = Math.round((wh - h) / 2) + "px";
+  }
+  window.addEventListener("resize", layout);
+  window.addEventListener("orientationchange", function () { setTimeout(layout, 200); });
+
+  function next() {
+    var x = new XMLHttpRequest();
+    x.open("GET", "/f?k=" + KEY + "&s=" + seq + "&_=" + (new Date().getTime()));
+    x.responseType = "blob";
+    x.timeout = 8000;
+    x.onload = function () {
+      if (x.status === 200) {
+        failures = 0;
+        msg.style.display = "none";
+        seq = parseInt(x.getResponseHeader("X-Seq"), 10) || seq;
+        var url = URL.createObjectURL(x.response);
+        img.onload = function () {
+          if (lastUrl) { URL.revokeObjectURL(lastUrl); }
+          lastUrl = url;
+          layout();
+          next();
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); setTimeout(next, 200); };
+        img.src = url;
+      } else if (x.status === 204) {
+        next();
+      } else if (x.status === 403) {
+        msg.style.display = "block";
+        msg.textContent = "Falscher Code. Adresse mit ?k=CODE aus dem PC-Fenster oeffnen.";
+      } else {
+        retry();
+      }
+    };
+    x.onerror = retry;
+    x.ontimeout = retry;
+    x.send();
+  }
+  function retry() {
+    failures++;
+    if (failures > 2) { msg.style.display = "block"; msg.textContent = "Verbindung verloren, versuche erneut ..."; }
+    setTimeout(next, 1000);
+  }
+
+  // ---- input -------------------------------------------------------------
+  var queue = [], sending = false, flushTimer = null;
+  function push(line) {
+    queue.push(line);
+    if (!flushTimer) { flushTimer = setTimeout(flush, 8); }
+  }
+  function flush() {
+    flushTimer = null;
+    if (sending || !queue.length) {
+      if (queue.length) { flushTimer = setTimeout(flush, 8); }
+      return;
+    }
+    var body = queue.join("\n");
+    queue = [];
+    sending = true;
+    var x = new XMLHttpRequest();
+    x.open("POST", "/i?k=" + KEY);
+    var done = function () { sending = false; if (queue.length) { flush(); } };
+    x.onload = done; x.onerror = done; x.ontimeout = done;
+    x.timeout = 3000;
+    x.send(body);
+  }
+  function norm(t) {
+    var r = img.getBoundingClientRect();
+    var x = (t.clientX - r.left) / r.width, y = (t.clientY - r.top) / r.height;
+    return [Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))];
+  }
+  function fmt(a) { return a[0].toFixed(5) + " " + a[1].toFixed(5); }
+
+  var mode = 0;           // 0 idle, 1 one finger (pointer), 2 two fingers (scroll)
+  var lastN = [0, 0], lastC = [0, 0];
+  function center(e) {
+    var a = e.touches[0], b = e.touches[1];
+    return [(a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2];
+  }
+  document.addEventListener("touchstart", function (e) {
+    e.preventDefault();
+    if (e.touches.length === 1) {
+      mode = 1;
+      lastN = norm(e.touches[0]);
+      push("b " + fmt(lastN));
+    } else if (e.touches.length === 2) {
+      if (mode === 1) { push("c " + fmt(lastN)); }
+      mode = 2;
+      lastC = center(e);
+    }
+  }, { passive: false });
+  document.addEventListener("touchmove", function (e) {
+    e.preventDefault();
+    if (mode === 1 && e.touches.length === 1) {
+      lastN = norm(e.touches[0]);
+      push("m " + fmt(lastN));
+    } else if (mode === 2 && e.touches.length >= 2) {
+      var c = center(e);
+      var r = img.getBoundingClientRect();
+      var sx = img.naturalWidth / r.width, sy = img.naturalHeight / r.height;
+      push("s " + ((c[0] - lastC[0]) * sx).toFixed(1) + " " + ((c[1] - lastC[1]) * sy).toFixed(1));
+      lastC = c;
+    }
+  }, { passive: false });
+  function end(e) {
+    e.preventDefault();
+    if (mode === 1) { push("e " + fmt(lastN)); }
+    if (e.touches.length === 0) { mode = 0; } else if (mode === 2 && e.touches.length < 2) { mode = 3; }
+  }
+  document.addEventListener("touchend", end, { passive: false });
+  document.addEventListener("touchcancel", function (e) {
+    e.preventDefault();
+    if (mode === 1) { push("c " + fmt(lastN)); }
+    if (e.touches.length === 0) { mode = 0; }
+  }, { passive: false });
+
+  next();
+})();
+</script>
+</body>
+</html>

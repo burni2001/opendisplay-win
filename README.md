@@ -66,6 +66,23 @@ Display**, like any monitor; Windows remembers where you put it.
 For USB, Windows needs Apple's device support, which comes with the
 **Apple Devices** app from the Microsoft Store (or iTunes). Wi-Fi needs nothing extra.
 
+## Web mode for old iPads (experimental)
+
+For an iPad that can no longer install the OpenDisplay app (the app needs iOS/iPadOS 15),
+`opendisplay-win web` shows the screen in Safari instead. Nothing is installed on the iPad.
+
+1. Install the virtual display driver as usual (otherwise the main screen is mirrored).
+2. Run `opendisplay-win.exe web` in a terminal. It prints an address such as
+   `http://192.168.1.20:8080/?k=ab3x9q`. Allow it in the Windows firewall prompt (private network).
+3. Open that address in Safari on the iPad (same Wi-Fi). *Share > Add to Home Screen* gives a
+   full-screen app without the Safari bar.
+
+Touch moves the mouse (tap = click, drag = drag), two fingers scroll. The picture is sent as JPEG
+frames, tuned with `--width/--height` (default 1280x960), `--fps` (30) and `--quality` (75). Compared
+with the app there is no Apple Pencil pressure, no mouse pointer on the picture and no USB; use Wi-Fi.
+Anyone on the network with the address (it contains a random access code) can control the PC, so only
+use it on a network you trust. Written for Safari 12 (iPad Air 1, iOS 12.5).
+
 ## The tray icon
 
 OpenDisplay runs quietly in the background. You'll find its icon next to the

@@ -1,0 +1,430 @@
+//! Web mode: show the (virtual) monitor in a browser instead of the OpenDisplay
+//! app. Meant for old iPads whose iOS no longer runs the app: Safari 12 is
+//! enough. The PC serves a small page, the picture as JPEG frames (long-polled,
+//! so a slow link just lowers the frame rate) and takes touch input back.
+//! No H.264 and no WebSocket: both are unreliable on old Safari.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use opendisplay_proto::control::{Scroll, Touch, TouchPhase};
+use tracing::{debug, info, warn};
+use windows::Win32::Graphics::Direct3D11::*;
+
+use crate::capture::{Capturer, Grab};
+use crate::desktop::OutputMode;
+use crate::input::Injector;
+
+const CLIENT_HTML: &str = include_str!("client.html");
+
+pub struct WebConfig {
+    pub display: String,
+    /// Size of the virtual monitor (and of the JPEG), in pixels.
+    pub width: u32,
+    pub height: u32,
+    pub port: u16,
+    pub fps: u32,
+    pub quality: u8,
+    /// Access code; random when `None`.
+    pub pin: Option<String>,
+}
+
+struct Frame {
+    seq: u64,
+    jpeg: Arc<Vec<u8>>,
+}
+
+struct Shared {
+    frame: Mutex<Frame>,
+    changed: Condvar,
+    /// Milliseconds since `start` when a client last asked for a frame.
+    last_poll: AtomicU64,
+    start: Instant,
+    key: String,
+    input: Mutex<Sender<InputEvent>>,
+}
+
+enum InputEvent {
+    Touch(Touch),
+    Scroll(Scroll),
+}
+
+fn random_key() -> String {
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut out = String::new();
+    for i in 0..6u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        out.push(ALPHABET[(h.finish() % ALPHABET.len() as u64) as usize] as char);
+    }
+    out
+}
+
+/// This PC's address on the LAN (no packet is sent).
+fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    Some(s.local_addr().ok()?.ip())
+}
+
+pub fn run(cfg: &WebConfig, stop: Arc<AtomicBool>) -> Result<()> {
+    let mut backend = crate::app::backend(&cfg.display, None);
+    let monitor = backend
+        .ensure(&OutputMode { width: cfg.width, height: cfg.height, hz: 60, scale: 1.0 })
+        .context("preparing the monitor to stream")?;
+    info!("web mode: streaming {} ({}) via {}", monitor.device_name, monitor.friendly, backend.name());
+
+    let key = cfg.pin.clone().unwrap_or_else(random_key);
+    let (itx, irx) = mpsc::channel::<InputEvent>();
+    let shared = Arc::new(Shared {
+        frame: Mutex::new(Frame { seq: 0, jpeg: Arc::new(Vec::new()) }),
+        changed: Condvar::new(),
+        last_poll: AtomicU64::new(0),
+        start: Instant::now(),
+        key: key.clone(),
+        input: Mutex::new(itx),
+    });
+
+    let result = (|| -> Result<()> {
+        let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cfg.port)))
+            .with_context(|| format!("listening on port {}", cfg.port))?;
+        listener.set_nonblocking(true)?;
+        let host = lan_ip().map(|i| i.to_string()).unwrap_or_else(|| "<PC-Adresse>".into());
+        println!("OpenDisplay Web: auf dem iPad in Safari oeffnen:");
+        println!("    http://{host}:{}/?k={key}", cfg.port);
+        println!("(Tipp: Teilen > Zum Home-Bildschirm, dann ohne Safari-Leiste. Beenden mit Strg+C.)");
+
+        // Input thread: owns the injector (it is not Send).
+        let rect = monitor.rect;
+        let istop = stop.clone();
+        let input_thread = std::thread::Builder::new().name("web-input".into()).spawn(move || {
+            let mut inj = Injector::new(rect);
+            while !istop.load(Ordering::Relaxed) {
+                match irx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(InputEvent::Touch(t)) => inj.touch(&t),
+                    Ok(InputEvent::Scroll(s)) => inj.scroll(&s),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            inj.release();
+        })?;
+
+        // Capture + encode thread.
+        let cshared = shared.clone();
+        let cstop = stop.clone();
+        let device = monitor.device_name.clone();
+        let (w, h, fps, quality) = (cfg.width, cfg.height, cfg.fps.max(1), cfg.quality);
+        let capture_thread = std::thread::Builder::new()
+            .name("web-capture".into())
+            .spawn(move || capture_loop(&device, w, h, fps, quality, &cshared, &cstop))?;
+
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    debug!("web client {peer}");
+                    let s = shared.clone();
+                    let st = stop.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("web-conn".into())
+                        .spawn(move || {
+                            if let Err(e) = serve(stream, &s, &st) {
+                                debug!("web connection {peer}: {e:#}");
+                            }
+                        });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    warn!("accept: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        shared.changed.notify_all();
+        let _ = capture_thread.join();
+        let _ = input_thread.join();
+        Ok(())
+    })();
+    backend.release();
+    result
+}
+
+fn capture_loop(device: &str, out_w: u32, out_h: u32, fps: u32, quality: u8, shared: &Shared, stop: &AtomicBool) {
+    let interval = Duration::from_secs_f64(1.0 / fps as f64);
+    let mut cap: Option<Capturer> = None;
+    let mut staging: Option<ID3D11Texture2D> = None;
+    let mut bgra: Vec<u8> = Vec::new();
+    let mut scaled: Vec<u8> = Vec::new();
+    let mut dirty = false;
+    let mut next_due = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let Some(c) = cap.as_mut() else {
+            match Capturer::new(device) {
+                Ok(c) => {
+                    info!("web capture on {} ({}x{})", c.gpu.adapter, c.width, c.height);
+                    staging = None;
+                    dirty = true;
+                    cap = Some(c);
+                }
+                Err(e) => {
+                    debug!("capture not ready: {e:#}");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            continue;
+        };
+        match c.grab(20) {
+            Ok(Grab::New) => dirty = true,
+            Ok(Grab::Idle) => {}
+            Err(e) => {
+                debug!("capture lost: {e:#}");
+                cap = None;
+                continue;
+            }
+        }
+        // Nobody watching: do not spend CPU on JPEGs.
+        let idle_ms = shared.start.elapsed().as_millis() as u64 - shared.last_poll.load(Ordering::Relaxed);
+        if idle_ms > 5000 {
+            std::thread::sleep(Duration::from_millis(50));
+            dirty = true;
+            continue;
+        }
+        if !dirty || !c.have_frame || Instant::now() < next_due {
+            continue;
+        }
+        dirty = false;
+        let started = Instant::now();
+        let (w, h) = (c.width, c.height);
+        if let Err(e) = read_back(c, &mut staging, &mut bgra) {
+            debug!("read back: {e:#}");
+            cap = None;
+            continue;
+        }
+        let (data, dw, dh): (&[u8], u32, u32) = if (w, h) == (out_w, out_h) {
+            (&bgra, w, h)
+        } else {
+            scale_box(&bgra, w, h, out_w, out_h, &mut scaled);
+            (&scaled, out_w, out_h)
+        };
+        let mut jpeg = Vec::with_capacity(200_000);
+        let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+        if let Err(e) = enc.encode(data, dw as u16, dh as u16, jpeg_encoder::ColorType::Bgra) {
+            warn!("jpeg: {e}");
+            continue;
+        }
+        {
+            let mut f = shared.frame.lock().unwrap();
+            f.seq += 1;
+            f.jpeg = Arc::new(jpeg);
+        }
+        shared.changed.notify_all();
+        let took = started.elapsed();
+        debug!("frame encoded in {} ms", took.as_millis());
+        next_due = Instant::now() + interval.saturating_sub(took);
+    }
+}
+
+/// Copy the captured BGRA image into `out` (tightly packed).
+fn read_back(cap: &Capturer, staging: &mut Option<ID3D11Texture2D>, out: &mut Vec<u8>) -> Result<()> {
+    let (w, h) = (cap.width as usize, cap.height as usize);
+    unsafe {
+        if staging.is_none() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            cap.frame.GetDesc(&mut desc);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut t = None;
+            cap.gpu.device.CreateTexture2D(&desc, None, Some(&mut t))?;
+            *staging = Some(t.context("no staging texture")?);
+        }
+        let st = staging.as_ref().expect("staging");
+        cap.gpu.context.CopyResource(st, &cap.frame);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        cap.gpu.context.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        out.resize(w * h * 4, 0);
+        for y in 0..h {
+            let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), w * 4);
+            out[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
+        }
+        cap.gpu.context.Unmap(st, 0);
+    }
+    Ok(())
+}
+
+/// Box-filter downscale (or nearest upscale) of BGRA, for a mirrored screen
+/// whose size differs from the JPEG size.
+fn scale_box(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, out: &mut Vec<u8>) {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    out.resize(dw * dh * 4, 0);
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut acc = [0u32; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * sw + x) * 4;
+                    acc[0] += src[p] as u32;
+                    acc[1] += src[p + 1] as u32;
+                    acc[2] += src[p + 2] as u32;
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let o = (dy * dw + dx) * 4;
+            out[o] = (acc[0] / n) as u8;
+            out[o + 1] = (acc[1] / n) as u8;
+            out[o + 2] = (acc[2] / n) as u8;
+            out[o + 3] = 255;
+        }
+    }
+}
+
+// ---- a minimal HTTP/1.1 server ----------------------------------------------
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    body: Vec<u8>,
+}
+
+fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
+    let mut line = String::new();
+    if r.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h)? == 0 {
+            return Ok(None);
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len.min(64 * 1024)];
+    r.read_exact(&mut body)?;
+    Ok(Some(Request { method, path, query, body }))
+}
+
+fn query_get<'a>(q: &'a str, name: &str) -> Option<&'a str> {
+    q.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
+}
+
+fn respond(w: &mut TcpStream, status: &str, ctype: &str, extra: &str, body: &[u8]) -> std::io::Result<()> {
+    write!(
+        w,
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra}Connection: keep-alive\r\n\r\n",
+        body.len()
+    )?;
+    w.write_all(body)?;
+    w.flush()
+}
+
+fn key_ok(given: Option<&str>, key: &str) -> bool {
+    let g = given.unwrap_or("").as_bytes();
+    let k = key.as_bytes();
+    g.len() == k.len() && g.iter().zip(k).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+fn serve(stream: TcpStream, shared: &Shared, stop: &AtomicBool) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    while !stop.load(Ordering::Relaxed) {
+        let Some(req) = read_request(&mut reader)? else { return Ok(()) };
+        let authorized = key_ok(query_get(&req.query, "k"), &shared.key);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/") if authorized => {
+                let page = CLIENT_HTML.replace("__KEY__", &shared.key);
+                respond(&mut writer, "200 OK", "text/html; charset=utf-8", "", page.as_bytes())?;
+            }
+            ("GET", "/" | "/f") | ("POST", "/i") if !authorized => {
+                respond(&mut writer, "403 Forbidden", "text/plain", "", b"wrong access code")?;
+            }
+            ("GET", "/f") => {
+                let since: u64 = query_get(&req.query, "s").and_then(|s| s.parse().ok()).unwrap_or(0);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut f = shared.frame.lock().unwrap();
+                shared.last_poll.store(shared.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                while f.seq <= since && !stop.load(Ordering::Relaxed) {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                    f = shared.changed.wait_timeout(f, left).unwrap().0;
+                    shared.last_poll.store(shared.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                if f.seq > since && !f.jpeg.is_empty() {
+                    let (seq, jpeg) = (f.seq, f.jpeg.clone());
+                    drop(f);
+                    let extra = format!("X-Seq: {seq}\r\nAccess-Control-Expose-Headers: X-Seq\r\n");
+                    respond(&mut writer, "200 OK", "image/jpeg", &extra, &jpeg)?;
+                } else {
+                    drop(f);
+                    respond(&mut writer, "204 No Content", "text/plain", "", b"")?;
+                }
+            }
+            ("POST", "/i") => {
+                let text = String::from_utf8_lossy(&req.body);
+                let tx = shared.input.lock().unwrap().clone();
+                for line in text.lines() {
+                    if let Some(ev) = parse_input(line) {
+                        let _ = tx.send(ev);
+                    }
+                }
+                respond(&mut writer, "204 No Content", "text/plain", "", b"")?;
+            }
+            _ => respond(&mut writer, "404 Not Found", "text/plain", "", b"not found")?,
+        }
+    }
+    Ok(())
+}
+
+/// `b|m|e|c x y` (touch began/moved/ended/cancelled, normalised) or `s dx dy`.
+fn parse_input(line: &str) -> Option<InputEvent> {
+    let mut it = line.split_whitespace();
+    let kind = it.next()?;
+    let a: f64 = it.next()?.parse().ok()?;
+    let b: f64 = it.next()?.parse().ok()?;
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let phase = match kind {
+        "b" => TouchPhase::Began,
+        "m" => TouchPhase::Moved,
+        "e" => TouchPhase::Ended,
+        "c" => TouchPhase::Cancelled,
+        "s" => return Some(InputEvent::Scroll(Scroll { dx: a.clamp(-2000.0, 2000.0), dy: b.clamp(-2000.0, 2000.0) })),
+        _ => return None,
+    };
+    Some(InputEvent::Touch(Touch { phase, x: a, y: b, t: None }))
+}

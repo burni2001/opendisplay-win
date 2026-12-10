@@ -126,6 +126,28 @@ enum Command {
         #[arg(long, default_value = "screenshot.png")]
         out: String,
     },
+    /// Show the screen in a browser (Safari on an old iPad that cannot run the
+    /// OpenDisplay app). Prints an address to open on the device.
+    Web {
+        /// What to stream, as for `run` (`auto`, `virtual`, `primary`, `DISPLAY2`).
+        #[arg(long, default_value = "auto")]
+        display: String,
+        /// Size of the virtual monitor and of the picture, in pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 960)]
+        height: u32,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// JPEG quality, 1-100.
+        #[arg(long, default_value_t = 75)]
+        quality: u8,
+        /// Access code in the address (random by default).
+        #[arg(long)]
+        pin: Option<String>,
+    },
     /// Capture a monitor and encode it to an .h264 file (no receiver needed).
     Probe {
         #[arg(long, default_value = "primary")]
@@ -313,6 +335,18 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::InstallDriver => driver::install()?,
         Command::UninstallDriver => driver::uninstall()?,
         Command::Screenshot { display, out } => screenshot(&display, &out)?,
+        Command::Web { display, width, height, port, fps, quality, pin } => {
+            guard::set_enabled(true);
+            let stop = STOP.get_or_init(|| Arc::new(AtomicBool::new(false))).clone();
+            unsafe {
+                let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_event), true);
+            }
+            let _instance = SingleInstance::acquire()?;
+            let cfg = opendisplay_win::web::WebConfig { display, width, height, port, fps, quality: quality.clamp(1, 100), pin };
+            let r = opendisplay_win::web::run(&cfg, stop);
+            CLEANED_UP.store(true, Ordering::Relaxed);
+            r?;
+        }
         Command::Probe { display, width, height, frames, out, software_encoder } => {
             probe(&display, width, height, frames, &out, software_encoder)?;
         }
